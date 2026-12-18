@@ -1,0 +1,11 @@
+# Pinned for the marine data job (.github/workflows/marine.yml).
+copernicusmarine==2.5.2
+xarray==2026.9.0
+zarr==3.4.2
+dask==2026.11.0
+fsspec==2026.9.0
+aiohttp==3.14.5
+requests==2.34.2
+numpy==2.5.3
+scipy==1.18.1
+eccodes==2.50.1

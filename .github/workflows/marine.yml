@@ -1,0 +1,117 @@
+# Marine data for Spain (waves: Copernicus Marine IBI/MED; gusts: ECMWF open data).
+# Builds coastal tiles, checks them and uploads them to Workers KV, where the StayOrSail
+# Worker serves /api/marine. See scripts/marine/build_marine.py.
+#
+# This repository is public only so that GitHub Actions minutes are free; the app lives in a
+# private repository. Security: the workflow runs only on a schedule or when someone with
+# write access starts it (the Worker's Cron Trigger, through the API). It has no
+# pull_request trigger, so a fork can never run it or read the secrets.
+#
+# Repository configuration:
+#   secrets.COPERNICUSMARINE_SERVICE_USERNAME / COPERNICUSMARINE_SERVICE_PASSWORD
+#                                   Copernicus Marine account (free)
+#   secrets.CLOUDFLARE_KV_TOKEN     token with only "Account · Workers KV Storage · Edit"
+#   secrets.CLOUDFLARE_ACCOUNT_ID   optional (defaults to the StayOrSail account)
+#   vars.MARINE_KV_NAMESPACE_ID     optional (defaults to the namespace bound as MARINE)
+name: Marine data
+
+on:
+  # Normally started on time by the Worker's Cron Trigger (worker/cron.ts → workflow_dispatch),
+  # after the Copernicus (IBI 02:00/13:30, MED 06:00/20:00 UTC) and ECMWF 00z/12z updates.
+  # GitHub's schedule is best-effort (it ran ~once a day, hours late): it stays as a fallback
+  # and skips itself when the data in production is recent.
+  schedule:
+    - cron: '40 3,9,15,21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marine
+  cancel-in-progress: false
+
+jobs:
+  # Late scheduled runs only: skip when production already has data from the last 5 h
+  # (the Cron Trigger got there first). Any doubt (no answer, no date) → build.
+  freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      # Prints skip=true|false. Fails open: any doubt means "build". Inline (no checkout needed).
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          SCRIPT: |
+            import datetime as dt, json, os, sys, urllib.request
+            skip = False
+            if os.environ.get("EVENT") == "schedule":
+                try:
+                    url = "https://stayorsail.com/api/marine?lat=39.47&lon=-0.33"
+                    req = urllib.request.Request(url, headers={"user-agent": "StayOrSail-marine-ci"})
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        gen = json.load(r)["generatedAt"]
+                    age_h = (dt.datetime.now(dt.timezone.utc)
+                             - dt.datetime.fromisoformat(gen.replace("Z", "+00:00"))).total_seconds() / 3600
+                    print(f"Datos en producción generados {gen} (hace {age_h:.1f} h)", file=sys.stderr)
+                    skip = age_h < 5
+                except Exception as err:
+                    print(f"No se pudo comprobar la frescura ({err!r}): se construye", file=sys.stderr)
+            print(f"skip={'true' if skip else 'false'}")
+        run: python3 -c "$SCRIPT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: freshness
+    if: needs.freshness.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # A repository variable (preferred) or, if it was created as a secret, the secret.
+      # Not secret (useless without the token); a repository variable or secret wins.
+      MARINE_KV_NAMESPACE_ID: ${{ vars.MARINE_KV_NAMESPACE_ID || secrets.MARINE_KV_NAMESPACE_ID || '6bdb69ff1aeb4217be068dafa42bfa77' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/marine/requirements.txt
+      - run: pip install -r scripts/marine/requirements.txt
+      - name: Unit tests (network retries)
+        working-directory: scripts/marine
+        run: python -m unittest -v test_build_marine
+
+      - name: Build tiles
+        env:
+          COPERNICUSMARINE_SERVICE_USERNAME: ${{ secrets.COPERNICUSMARINE_SERVICE_USERNAME }}
+          COPERNICUSMARINE_SERVICE_PASSWORD: ${{ secrets.COPERNICUSMARINE_SERVICE_PASSWORD }}
+        run: |
+          if [ -z "$COPERNICUSMARINE_SERVICE_USERNAME" ] || [ -z "$COPERNICUSMARINE_SERVICE_PASSWORD" ]; then
+            echo "Faltan los secretos COPERNICUSMARINE_SERVICE_USERNAME / _PASSWORD" >&2; exit 1
+          fi
+          python scripts/marine/build_marine.py --out tiles
+
+      - name: Check tiles (nothing is uploaded if this fails)
+        run: python scripts/marine/check_tiles.py tiles
+
+      - name: Upload to Workers KV
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_KV_TOKEN }}
+          # The account ID is not secret; the secret (if any) wins.
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || 'b03bd6bdbe41bc1807c15810d892cdb4' }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "Falta el secreto CLOUDFLARE_KV_TOKEN: no se sube nada" >&2; exit 1
+          fi
+          python scripts/marine/upload_kv.py tiles
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f tiles/index.json ]; then
+            python -c "import json;d=json.load(open('tiles/index.json'));print('Generado', d['generatedAt'], '·', len(d['tiles']), 'teselas');print(json.dumps(d['sources']))" >> "$GITHUB_STEP_SUMMARY"
+          fi
